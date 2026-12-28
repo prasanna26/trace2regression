@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trace2regression"
+version = "0.1.0"
+description = "Turn enterprise agent JSONL traces into deterministic eval datasets and CI release gates."
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12,<1",
+    "pydantic>=2.7,<3",
+]
+
+[project.scripts]
+trace2regression = "trace2regression.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trace2regression"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
