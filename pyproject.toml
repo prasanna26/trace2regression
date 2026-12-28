@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "trace2regression"
 version = "0.1.0"
 description = "Turn enterprise agent JSONL traces into deterministic eval datasets and CI release gates."
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12,<1",
