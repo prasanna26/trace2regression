@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from trace2regression import __version__
-from trace2regression.curate import BuildValidationError, CurateError, build_dataset
+from trace2regression.curate import (
+    BuildValidationError,
+    CurateError,
+    _write_files_atomically,
+    build_dataset,
+)
+from trace2regression.report import (
+    ReportError,
+    load_report,
+    reevaluate_report_gate,
+    render_markdown,
+    run_eval,
+    write_report_artifacts,
+)
+from trace2regression.scorers import parse_scorer_names, resolve_scorers
 
 app = typer.Typer(
     name="trace2regression",
@@ -17,6 +32,14 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
     no_args_is_help=True,
 )
+
+
+class SplitFilter(StrEnum):
+    """Dataset split filter for `run`."""
+
+    all = "all"
+    train = "train"
+    dev = "dev"
 
 
 def _version_callback(value: bool) -> None:
@@ -90,14 +113,134 @@ def build(
 
 
 @app.command()
-def run() -> None:
+def run(
+    dataset_dir: Annotated[
+        Path,
+        typer.Argument(help="Dataset directory containing cases.jsonl."),
+    ],
+    scorers: Annotated[
+        str,
+        typer.Option("--scorers", help="Comma-separated scorers (exact,contains,regex)."),
+    ] = "exact",
+    split: Annotated[
+        SplitFilter,
+        typer.Option("--split", help="Dataset split to evaluate (all, train, dev)."),
+    ] = SplitFilter.all,
+    min_pass_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--min-pass-rate",
+            help="Minimum required pass rate per scorer (0.0 to 1.0).",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Output directory for report.json and report.md (defaults to DATASET_DIR).",
+        ),
+    ] = None,
+    max_failures: Annotated[
+        int,
+        typer.Option("--max-failures", help="Maximum failing case rows included in report.md."),
+    ] = 20,
+    created_at: Annotated[
+        str | None,
+        typer.Option("--created-at", help="Optional ISO-8601 UTC timestamp override."),
+    ] = None,
+) -> None:
     """Run deterministic scorers against a curated dataset and evaluate release gates."""
-    typer.echo("run command is not yet implemented.", err=True)
-    raise typer.Exit(code=2)
+    try:
+        scorer_names = parse_scorer_names(scorers)
+        resolved_scorers = resolve_scorers(scorer_names)
+        eval_report = run_eval(
+            dataset_dir,
+            scorers=resolved_scorers,
+            split=split.value,
+            min_pass_rate=min_pass_rate,
+            created_at=created_at,
+        )
+        out_dir = output if output is not None else dataset_dir
+        report_json_path, report_md_path = write_report_artifacts(
+            eval_report,
+            out_dir,
+            max_failures=max_failures,
+        )
+    except (ValueError, ReportError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    typer.echo(
+        f"Evaluated dataset: {dataset_dir} "
+        f"(split: {eval_report.split}, cases: {eval_report.total_cases})"
+    )
+    pad = max(len(s.scorer) for s in eval_report.summaries) + 1
+    for summary in eval_report.summaries:
+        rate_str = "N/A" if summary.pass_rate is None else f"{summary.pass_rate:.1%}"
+        extra = f", {summary.errored} errored" if summary.errored else ""
+        label = f"{summary.scorer}:".ljust(pad)
+        typer.echo(
+            f"  {label} {rate_str} "
+            f"({summary.passed}/{summary.scored_cases} passed, "
+            f"{summary.unscored} unscored{extra})"
+        )
+
+    if not eval_report.gate.enabled:
+        gate_label = "DISABLED"
+    elif eval_report.gate.passed:
+        gate_label = "PASS"
+    else:
+        gate_label = "FAIL"
+
+    typer.echo(f"Gate: {gate_label} — {eval_report.gate.reason}")
+    typer.echo("Reports written:")
+    typer.echo(f"  {report_json_path}")
+    typer.echo(f"  {report_md_path}")
+
+    if eval_report.gate.enabled and not eval_report.gate.passed:
+        raise typer.Exit(code=1)
 
 
 @app.command()
-def report() -> None:
+def report(
+    report_json: Annotated[
+        Path,
+        typer.Argument(help="Path to an existing report.json artifact."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Write Markdown report to file path (prints to stdout if omitted).",
+        ),
+    ] = None,
+    min_pass_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--min-pass-rate",
+            help="Re-evaluate gate against stored summaries without re-running scorers.",
+        ),
+    ] = None,
+    max_failures: Annotated[
+        int,
+        typer.Option("--max-failures", help="Maximum failing case rows included in report.md."),
+    ] = 20,
+) -> None:
     """Render a Markdown report from an existing report.json artifact."""
-    typer.echo("report command is not yet implemented.", err=True)
-    raise typer.Exit(code=2)
+    try:
+        eval_report = load_report(report_json)
+        if min_pass_rate is not None:
+            eval_report = reevaluate_report_gate(eval_report, min_pass_rate)
+        markdown = render_markdown(eval_report, max_failures=max_failures)
+        if output is not None:
+            _write_files_atomically(output.parent, {output.name: markdown.encode("utf-8")})
+        else:
+            typer.echo(markdown, nl=False)
+    except (ReportError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if min_pass_rate is not None and not eval_report.gate.passed:
+        raise typer.Exit(code=1)

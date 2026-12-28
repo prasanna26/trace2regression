@@ -15,6 +15,14 @@ from trace2regression.schema import (
     ToolCall,
     TraceRecord,
 )
+from trace2regression.scorers import (
+    BUILTIN_SCORERS,
+    ContainsScorer,
+    ExactScorer,
+    RegexScorer,
+    Scorer,
+    resolve_scorers,
+)
 
 __version__ = "0.1.0"
 
@@ -33,4 +41,10 @@ __all__ = [
     "GateResult",
     "FailingCaseExcerpt",
     "EvalReport",
+    "Scorer",
+    "ExactScorer",
+    "ContainsScorer",
+    "RegexScorer",
+    "BUILTIN_SCORERS",
+    "resolve_scorers",
 ]
