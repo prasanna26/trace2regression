@@ -51,6 +51,7 @@ class TraceRecord(BaseModel):
     input: str
     output: str
     expected: str | None = None
+    label: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -78,6 +79,7 @@ class DatasetCase(BaseModel):
     input: str
     output: str
     expected: str | None = None
+    label: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     split: SplitName

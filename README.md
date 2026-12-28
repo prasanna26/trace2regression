@@ -25,15 +25,15 @@ The bundled `examples/support_triage_traces.jsonl` contains 20 synthetic support
 ### 1. Build a deterministic dataset
 
 ```bash
-uv run trace2regression build examples/support_triage_traces.jsonl -o /tmp/ds
+uv run trace2regression build examples/support_triage_traces.jsonl -o dataset/
 ```
 
 ```text
-Built dataset: /tmp/ds
+Built dataset: dataset
   Records read:       20
   Duplicates removed: 2
   Cases written:      18 (train: 15, dev: 3)
-  Manifest hash:      f35f71aecc6c1a02965cc37e7626c5ff7f17cc1e8a500311a339e94c7034d896
+  Manifest hash:      b559a7c12e7e9d1dd0af4de4a8e55a6803c212f0ec9ecdca670f8400da39e120
 ```
 
 Re-running `build` on the same file always produces byte-identical `cases.jsonl` and the exact same `manifest_hash`.
@@ -41,18 +41,18 @@ Re-running `build` on the same file always produces byte-identical `cases.jsonl`
 ### 2. Run deterministic scorers with a release gate
 
 ```bash
-uv run trace2regression run /tmp/ds --scorers exact,contains,regex --min-pass-rate 0.9
+uv run trace2regression run dataset/ --scorers exact,contains,regex --min-pass-rate 0.9
 ```
 
 ```text
-Evaluated dataset: /tmp/ds (split: all, cases: 18)
+Evaluated dataset: dataset (split: all, cases: 18)
   exact:    68.8% (11/16 passed, 2 unscored)
   contains: 81.2% (13/16 passed, 2 unscored)
   regex:    81.2% (13/16 passed, 2 unscored)
 Gate: FAIL — Gate failed (min_pass_rate=90.0%): exact=68.8% (11/16), contains=81.2% (13/16), regex=81.2% (13/16)
 Reports written:
-  /tmp/ds/report.json
-  /tmp/ds/report.md
+  dataset/report.json
+  dataset/report.md
 ```
 
 Exit code: **`1`** (gate failed; `report.json` and `report.md` are still written so CI can upload or comment them on the PR).
@@ -60,15 +60,15 @@ Exit code: **`1`** (gate failed; `report.json` and `report.md` are still written
 ### 3. Render the PR-ready Markdown report
 
 ```bash
-uv run trace2regression report /tmp/ds/report.json
+uv run trace2regression report dataset/report.json
 ```
 
 ```markdown
 # trace2regression Evaluation Report
 
 - **Gate:** ❌ FAIL — Gate failed (min_pass_rate=90.0%): exact=68.8% (11/16), contains=81.2% (13/16), regex=81.2% (13/16)
-- **Dataset:** `ds` (split: `all`, cases: 18, manifest: `f35f71aecc6c`)
-- **Generated:** `2026-12-28T22:51:45Z`
+- **Dataset:** `dataset` (split: `all`, cases: 18, manifest: `b559a7c12e7e`)
+- **Generated:** `2026-12-28T22:54:48Z`
 
 ## Scorer Summary
 
@@ -123,6 +123,7 @@ All persisted contracts use strict Pydantic v2 models (`extra="forbid"`) so typo
 | `input` | `str` | Yes | Non-blank prompt/ticket text; normalized (`NFKC`, collapsed whitespace, `casefold`) for dedup while preserved verbatim |
 | `output` | `str` | Yes | Agent response text (empty string `""` allowed) |
 | `expected` | `str \| null` | No | Ground-truth target (or Python regex pattern for `regex` scorer); `null`/omitted → `unscored` |
+| `label` | `str \| null` | No | Optional human review or triage tag (e.g., `"good"`, `"verbose"`, `"regression"`); preserved verbatim in `cases.jsonl` |
 | `tool_calls` | `list[ToolCall]` | No | Optional list of `{name, args, result, error}` tool invocations |
 | `metadata` | `dict[str, Any]` | No | Arbitrary key-value context (`agent_version`, `channel`, `latency_ms`, etc.) |
 

@@ -239,6 +239,7 @@ def build_dataset(
             input=record.input,
             output=record.output,
             expected=record.expected,
+            label=record.label,
             tool_calls=record.tool_calls,
             metadata=record.metadata,
             split=assign_split(record.id, seed=seed, train_ratio=train_ratio),

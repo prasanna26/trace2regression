@@ -146,6 +146,7 @@ def test_dedup_normalization_preserves_first_and_sorts_cases_by_id(tmp_path: Pat
                 "input": "  Can I get a REFUND?\t",
                 "output": "BILLING_REFUND",
                 "expected": "BILLING_REFUND",
+                "label": "good",
                 "tool_calls": [{"name": "lookup_account", "args": {"tier": "pro"}, "result": "ok"}],
                 "metadata": {"channel": "email"},
             },
@@ -182,8 +183,10 @@ def test_dedup_normalization_preserves_first_and_sorts_cases_by_id(tmp_path: Pat
     cases = [DatasetCase.model_validate_json(line) for line in lines]
     # Sorted ascending by id
     assert [c.id for c in cases] == ["t-002", "t-003"]
-    # Verbatim input preserved on kept first occurrence (t-003)
+    # Verbatim input preserved on kept first occurrence (t-003), plus optional label preserved
+    assert cases[0].label is None
     assert cases[1].input == "  Can I get a REFUND?\t"
+    assert cases[1].label == "good"
     assert cases[1].tool_calls[0].name == "lookup_account"
     assert cases[1].metadata == {"channel": "email"}
 
@@ -274,3 +277,25 @@ def test_cli_build_success_and_error_exit_codes(tmp_path: Path) -> None:
     assert bad_res.exit_code == 2
     assert "Line 1:" in bad_res.output
     assert not (tmp_path / "bad_out").exists()
+
+
+def test_optional_label_preserved_and_validated(tmp_path: Path) -> None:
+    raw = _write_jsonl(
+        tmp_path / "labels.jsonl",
+        [
+            {"id": "l-1", "input": "First ticket", "output": "OK", "label": "good"},
+            {"id": "l-2", "input": "Second ticket", "output": "BAD", "label": None},
+            {"id": "l-3", "input": "Third ticket", "output": "OK"},
+        ],
+    )
+    out_dir = tmp_path / "ds_labels"
+    build_dataset(raw, out_dir, created_at="2026-12-28T00:00:00Z")
+
+    cases = [
+        DatasetCase.model_validate_json(line)
+        for line in (out_dir / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    by_id = {c.id: c for c in cases}
+    assert by_id["l-1"].label == "good"
+    assert by_id["l-2"].label is None
+    assert by_id["l-3"].label is None
