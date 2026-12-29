@@ -5,6 +5,12 @@ from __future__ import annotations
 import re
 from typing import Protocol, runtime_checkable
 
+from trace2regression.llm_judge import (
+    HTTPTransport,
+    LLMJudgeConfig,
+    LLMJudgeScorer,
+    SleepFn,
+)
 from trace2regression.schema import CaseScore, DatasetCase
 
 
@@ -128,11 +134,13 @@ BUILTIN_SCORERS: dict[str, Scorer] = {
     "regex": RegexScorer(),
 }
 
+SUPPORTED_SCORER_NAMES: tuple[str, ...] = ("exact", "contains", "regex", "llm_judge")
+
 
 def parse_scorer_names(raw: str) -> list[str]:
     """Parse comma-separated scorer names, trimming whitespace and preserving order."""
     if not raw or not raw.strip():
-        choices = ", ".join(BUILTIN_SCORERS)
+        choices = ", ".join(SUPPORTED_SCORER_NAMES)
         raise ValueError(f"At least one scorer must be specified (choices: {choices})")
 
     seen: set[str] = set()
@@ -147,13 +155,19 @@ def parse_scorer_names(raw: str) -> list[str]:
     return parsed
 
 
-def resolve_scorers(names: list[str]) -> list[Scorer]:
-    """Resolve scorer names against BUILTIN_SCORERS, preserving unique order."""
+def resolve_scorers(
+    names: list[str],
+    *,
+    llm_judge_config: LLMJudgeConfig | None = None,
+    llm_judge_transport: HTTPTransport | None = None,
+    llm_judge_sleep: SleepFn | None = None,
+) -> list[Scorer]:
+    """Resolve scorer names against built-in deterministic scorers and optional llm_judge."""
     if not names:
-        choices = ", ".join(BUILTIN_SCORERS)
+        choices = ", ".join(SUPPORTED_SCORER_NAMES)
         raise ValueError(f"At least one scorer must be specified (choices: {choices})")
 
-    resolved: list[Scorer] = []
+    ordered_unique: list[str] = []
     seen: set[str] = set()
     unknown: list[str] = []
 
@@ -161,15 +175,32 @@ def resolve_scorers(names: list[str]) -> list[Scorer]:
         name = raw_name.strip()
         if name in seen:
             continue
-        if name not in BUILTIN_SCORERS:
+        if name not in SUPPORTED_SCORER_NAMES:
             unknown.append(name)
             continue
         seen.add(name)
-        resolved.append(BUILTIN_SCORERS[name])
+        ordered_unique.append(name)
 
     if unknown:
-        choices = ", ".join(BUILTIN_SCORERS)
+        choices = ", ".join(SUPPORTED_SCORER_NAMES)
         bad = ", ".join(repr(u) for u in unknown)
         raise ValueError(f"Unknown scorer(s): {bad} (choices: {choices})")
+
+    resolved: list[Scorer] = []
+    for name in ordered_unique:
+        if name == "llm_judge":
+            if llm_judge_config is None:
+                raise ValueError(
+                    "Scorer 'llm_judge' requires an LLMJudgeConfig (pass --judge-model on the CLI)."
+                )
+            resolved.append(
+                LLMJudgeScorer(
+                    llm_judge_config,
+                    transport=llm_judge_transport,
+                    sleep=llm_judge_sleep,
+                )
+            )
+        else:
+            resolved.append(BUILTIN_SCORERS[name])
 
     return resolved

@@ -158,7 +158,7 @@ def run_eval(
     min_pass_rate: float | None = None,
     created_at: str | None = None,
 ) -> EvalReport:
-    """Run deterministic scorers over a dataset directory and return an EvalReport."""
+    """Run scorers over a dataset directory and return an EvalReport."""
     if not scorers:
         raise ReportError("At least one scorer is required.")
     _validate_min_pass_rate(min_pass_rate)
@@ -312,7 +312,7 @@ def render_markdown(report: EvalReport, *, max_failures: int = 20) -> str:
     lines.extend(
         [
             "",
-            "> Note: Unscored cases (missing `expected`) are excluded from pass-rate denominators "
+            "> Note: Unscored cases are excluded from pass-rate denominators "
             "and never counted as failures.",
             "",
         ]

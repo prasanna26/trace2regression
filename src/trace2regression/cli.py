@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 
 from trace2regression import __version__
 from trace2regression.curate import (
@@ -15,6 +16,7 @@ from trace2regression.curate import (
     _write_files_atomically,
     build_dataset,
 )
+from trace2regression.llm_judge import LLMJudgeConfig, LLMJudgeConfigError
 from trace2regression.report import (
     ReportError,
     load_report,
@@ -40,6 +42,27 @@ class SplitFilter(StrEnum):
     all = "all"
     train = "train"
     dev = "dev"
+
+
+class JudgeProviderChoice(StrEnum):
+    """LLM judge API provider choices."""
+
+    openai = "openai"
+    anthropic = "anthropic"
+
+
+def _load_rubric_file(rubric_path: Path) -> str:
+    if not rubric_path.exists():
+        raise LLMJudgeConfigError(f"Rubric file not found: {rubric_path}")
+    if not rubric_path.is_file():
+        raise LLMJudgeConfigError(f"Rubric path is not a file: {rubric_path}")
+    try:
+        content = rubric_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LLMJudgeConfigError(f"Failed to read rubric file '{rubric_path}': {exc}") from exc
+    if not content.strip():
+        raise LLMJudgeConfigError(f"Rubric file is empty: {rubric_path}")
+    return content
 
 
 def _version_callback(value: bool) -> None:
@@ -120,7 +143,10 @@ def run(
     ],
     scorers: Annotated[
         str,
-        typer.Option("--scorers", help="Comma-separated scorers (exact,contains,regex)."),
+        typer.Option(
+            "--scorers",
+            help="Comma-separated scorers (exact,contains,regex,llm_judge).",
+        ),
     ] = "exact",
     split: Annotated[
         SplitFilter,
@@ -149,11 +175,93 @@ def run(
         str | None,
         typer.Option("--created-at", help="Optional ISO-8601 UTC timestamp override."),
     ] = None,
+    judge_provider: Annotated[
+        JudgeProviderChoice,
+        typer.Option(
+            "--judge-provider",
+            envvar="TRACE2REGRESSION_JUDGE_PROVIDER",
+            help="LLM judge API provider (openai or anthropic).",
+        ),
+    ] = JudgeProviderChoice.openai,
+    judge_model: Annotated[
+        str | None,
+        typer.Option(
+            "--judge-model",
+            envvar="TRACE2REGRESSION_JUDGE_MODEL",
+            help="Model ID for llm_judge (required when llm_judge is selected).",
+        ),
+    ] = None,
+    judge_base_url: Annotated[
+        str | None,
+        typer.Option(
+            "--judge-base-url",
+            envvar="TRACE2REGRESSION_JUDGE_BASE_URL",
+            help="Override API base URL (e.g. http://localhost:11434/v1 for Ollama).",
+        ),
+    ] = None,
+    judge_api_key_env: Annotated[
+        str | None,
+        typer.Option(
+            "--judge-api-key-env",
+            help="Env var name holding the judge API key (defaults to provider standard).",
+        ),
+    ] = None,
+    judge_rubric: Annotated[
+        Path | None,
+        typer.Option(
+            "--judge-rubric",
+            help="Optional UTF-8 rubric file path for llm_judge evaluation.",
+        ),
+    ] = None,
+    judge_pass_threshold: Annotated[
+        float,
+        typer.Option(
+            "--judge-pass-threshold",
+            help="Minimum score in [0.0, 1.0] required for llm_judge to pass a case.",
+        ),
+    ] = 0.7,
+    judge_timeout: Annotated[
+        float,
+        typer.Option(
+            "--judge-timeout",
+            help="HTTP timeout in seconds for llm_judge calls.",
+        ),
+    ] = 30.0,
+    judge_temperature: Annotated[
+        float,
+        typer.Option(
+            "--judge-temperature",
+            help="Sampling temperature for llm_judge.",
+        ),
+    ] = 0.0,
 ) -> None:
-    """Run deterministic scorers against a curated dataset and evaluate release gates."""
+    """Run deterministic and/or LLM-as-a-judge scorers and evaluate release gates."""
     try:
         scorer_names = parse_scorer_names(scorers)
-        resolved_scorers = resolve_scorers(scorer_names)
+        llm_judge_config: LLMJudgeConfig | None = None
+        if "llm_judge" in scorer_names:
+            if judge_model is None or not judge_model.strip():
+                raise LLMJudgeConfigError(
+                    "--judge-model (or TRACE2REGRESSION_JUDGE_MODEL) is required when using "
+                    "the 'llm_judge' scorer."
+                )
+            rubric_text = _load_rubric_file(judge_rubric) if judge_rubric is not None else None
+            try:
+                llm_judge_config = LLMJudgeConfig(
+                    provider=judge_provider.value,
+                    model=judge_model,
+                    base_url=judge_base_url,
+                    api_key_env=judge_api_key_env,
+                    rubric=rubric_text,
+                    pass_threshold=judge_pass_threshold,
+                    timeout=judge_timeout,
+                    temperature=judge_temperature,
+                )
+            except ValidationError as exc:
+                details = "; ".join(err.get("msg", "validation error") for err in exc.errors())
+                raise LLMJudgeConfigError(f"Invalid llm_judge configuration: {details}") from None
+
+        resolved_scorers = resolve_scorers(scorer_names, llm_judge_config=llm_judge_config)
         eval_report = run_eval(
             dataset_dir,
             scorers=resolved_scorers,

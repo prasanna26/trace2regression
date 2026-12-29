@@ -1,5 +1,10 @@
-"""trace2regression: deterministic trace-to-regression CLI for enterprise agents."""
+"""trace2regression: trace-to-regression CLI for enterprise agents."""
 
+from trace2regression.llm_judge import (
+    LLMJudgeConfig,
+    LLMJudgeConfigError,
+    LLMJudgeScorer,
+)
 from trace2regression.schema import (
     MANIFEST_HASH_FIELDS,
     SCHEMA_VERSION,
@@ -17,6 +22,7 @@ from trace2regression.schema import (
 )
 from trace2regression.scorers import (
     BUILTIN_SCORERS,
+    SUPPORTED_SCORER_NAMES,
     ContainsScorer,
     ExactScorer,
     RegexScorer,
@@ -24,7 +30,7 @@ from trace2regression.scorers import (
     resolve_scorers,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -45,6 +51,10 @@ __all__ = [
     "ExactScorer",
     "ContainsScorer",
     "RegexScorer",
+    "LLMJudgeConfig",
+    "LLMJudgeConfigError",
+    "LLMJudgeScorer",
     "BUILTIN_SCORERS",
+    "SUPPORTED_SCORER_NAMES",
     "resolve_scorers",
 ]

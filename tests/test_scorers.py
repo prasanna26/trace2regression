@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+from trace2regression.llm_judge import HTTPResponse, LLMJudgeConfig
 from trace2regression.schema import CaseScore, DatasetCase
 from trace2regression.scorers import (
     BUILTIN_SCORERS,
+    SUPPORTED_SCORER_NAMES,
     ContainsScorer,
     ExactScorer,
     RegexScorer,
@@ -132,4 +134,21 @@ def test_parse_and_resolve_scorers() -> None:
         parse_scorer_names("exact,")
 
     with pytest.raises(ValueError, match="Unknown scorer"):
+        resolve_scorers(["exact", "nonexistent"])
+
+    # BUILTIN_SCORERS remains strictly deterministic-only
+    assert set(BUILTIN_SCORERS) == {"exact", "contains", "regex"}
+    assert SUPPORTED_SCORER_NAMES == ("exact", "contains", "regex", "llm_judge")
+
+    # Requesting llm_judge without config raises clear ValueError
+    with pytest.raises(ValueError, match="requires an LLMJudgeConfig"):
         resolve_scorers(["exact", "llm_judge"])
+
+    # Requesting llm_judge with config and fake transport resolves cleanly
+    cfg = LLMJudgeConfig(model="llama3.2", base_url="http://localhost:11434/v1")
+    mixed = resolve_scorers(
+        ["exact", "llm_judge"],
+        llm_judge_config=cfg,
+        llm_judge_transport=lambda *_args: HTTPResponse(200, "{}"),
+    )
+    assert [s.name for s in mixed] == ["exact", "llm_judge"]

@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
+from trace2regression.cli import app
 from trace2regression.curate import build_dataset
 from trace2regression.llm_judge import (
     HTTPResponse,
@@ -473,3 +475,191 @@ def test_secret_sentinel_never_leaks_in_case_score_or_reports(
     assert SENTINEL_SECRET not in report_json_text
     assert SENTINEL_SECRET not in report_md_text
     assert SENTINEL_SECRET not in render_markdown(report)
+
+
+def test_cli_llm_judge_mixed_scorers_rubric_gate_and_fail_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    repo_root = Path(__file__).resolve().parents[1]
+    rubric_path = repo_root / "examples" / "support_triage_rubric.md"
+    assert rubric_path.exists()
+
+    raw = tmp_path / "traces.jsonl"
+    raw.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "t-pass",
+                        "input": "Duplicate renewal charge, please refund.",
+                        "output": "Routed to BILLING_REFUND after verifying duplicate charge.",
+                        "expected": "BILLING_REFUND",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "t-fail",
+                        "input": "Unrecognized API token activity, revoke immediately.",
+                        "output": "GENERAL_HOWTO",
+                        "expected": "SECURITY_AUDIT",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "t-unlabeled",
+                        "input": "Do you have a dark mode roadmap?",
+                        "output": "GENERAL_HOWTO",
+                        "expected": None,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds_dir = tmp_path / "ds"
+    build_dataset(raw, ds_dir, created_at="2026-12-29T00:00:00Z")
+
+    # 1. Fail-fast exit 2 when --judge-model is missing
+    monkeypatch.delenv("TRACE2REGRESSION_JUDGE_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    missing_model = runner.invoke(app, ["run", str(ds_dir), "--scorers", "exact,llm_judge"])
+    assert missing_model.exit_code == 2
+    assert "--judge-model" in missing_model.output
+
+    # 2. Fail-fast exit 2 when cloud API key env var is unset
+    missing_key = runner.invoke(
+        app,
+        ["run", str(ds_dir), "--scorers", "llm_judge", "--judge-model", "gpt-4o-mini"],
+    )
+    assert missing_key.exit_code == 2
+    assert "OPENAI_API_KEY" in missing_key.output
+
+    # 3. Fail-fast exit 2 when rubric path does not exist
+    bad_rubric = runner.invoke(
+        app,
+        [
+            "run",
+            str(ds_dir),
+            "--scorers",
+            "llm_judge",
+            "--judge-model",
+            "llama3.2",
+            "--judge-base-url",
+            "http://localhost:11434/v1",
+            "--judge-rubric",
+            str(tmp_path / "missing_rubric.md"),
+        ],
+    )
+    assert bad_rubric.exit_code == 2
+    assert "Rubric file not found" in bad_rubric.output
+
+    # 4. Deterministic-only run stays 100% isolated (never reads API key or rubric)
+    det_only = runner.invoke(
+        app,
+        [
+            "run",
+            str(ds_dir),
+            "--scorers",
+            "exact",
+            "--judge-rubric",
+            str(tmp_path / "missing_rubric.md"),
+            "-o",
+            str(tmp_path / "det_out"),
+        ],
+    )
+    assert det_only.exit_code == 0
+
+    # 5. Mixed --scorers exact,contains,llm_judge with rubric (mocked transport) -> exit 1 on 0.9
+    def mock_judge_transport(
+        url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
+    ) -> HTTPResponse:
+        prompt = payload["messages"][1]["content"]
+        if "Unrecognized API token activity" in prompt:
+            return HTTPResponse(
+                200,
+                _openai_ok('{"score": 0.15, "reason": "Missed critical security escalation."}'),
+            )
+        return HTTPResponse(
+            200,
+            _openai_ok('{"score": 0.95, "reason": "Accurate and helpful triage routing."}'),
+        )
+
+    monkeypatch.setattr("trace2regression.llm_judge.default_urllib_transport", mock_judge_transport)
+    monkeypatch.setenv("OPENAI_API_KEY", SENTINEL_SECRET)
+
+    mixed_out = tmp_path / "mixed_out"
+    mixed_fail = runner.invoke(
+        app,
+        [
+            "run",
+            str(ds_dir),
+            "--scorers",
+            "exact,contains,llm_judge",
+            "--judge-model",
+            "gpt-4o-mini",
+            "--judge-rubric",
+            str(rubric_path),
+            "--min-pass-rate",
+            "0.9",
+            "-o",
+            str(mixed_out),
+            "--created-at",
+            "2026-12-29T00:10:00Z",
+        ],
+    )
+    assert mixed_fail.exit_code == 1
+    assert "llm_judge:" in mixed_fail.stdout
+    assert "66.7% (2/3 passed, 0 unscored)" in mixed_fail.stdout
+    assert SENTINEL_SECRET not in mixed_fail.output
+    assert (mixed_out / "report.json").exists()
+    assert (mixed_out / "report.md").exists()
+
+    # 6. Passing gate -> exit 0 (2/3 = 66.7% >= 60.0%)
+    pass_out = tmp_path / "pass_out"
+    pass_run = runner.invoke(
+        app,
+        [
+            "run",
+            str(ds_dir),
+            "--scorers",
+            "llm_judge",
+            "--judge-model",
+            "gpt-4o-mini",
+            "--judge-rubric",
+            str(rubric_path),
+            "--min-pass-rate",
+            "0.6",
+            "-o",
+            str(pass_out),
+        ],
+    )
+    assert pass_run.exit_code == 0
+    assert "Gate: PASS" in pass_run.stdout
+
+    # 7. CLI error path with echoing HTTP 401 never leaks secret to stdout/stderr/report files
+    monkeypatch.setattr(
+        "trace2regression.llm_judge.default_urllib_transport",
+        lambda url, *_args: HTTPResponse(401, f"Unauthorized key {SENTINEL_SECRET} at {url}"),
+    )
+    err_out = tmp_path / "err_out"
+    err_run = runner.invoke(
+        app,
+        [
+            "run",
+            str(ds_dir),
+            "--scorers",
+            "llm_judge",
+            "--judge-model",
+            "gpt-4o-mini",
+            "--min-pass-rate",
+            "0.5",
+            "-o",
+            str(err_out),
+        ],
+    )
+    assert err_run.exit_code == 1
+    assert SENTINEL_SECRET not in err_run.output
+    assert SENTINEL_SECRET not in (err_out / "report.json").read_text(encoding="utf-8")
+    assert SENTINEL_SECRET not in (err_out / "report.md").read_text(encoding="utf-8")
