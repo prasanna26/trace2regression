@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 trace2regression = "trace2regression.cli:app"
+t2r = "trace2regression.cli:app"
 
 [dependency-groups]
 dev = [

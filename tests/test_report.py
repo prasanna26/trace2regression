@@ -206,9 +206,59 @@ def test_render_markdown_escapes_tables_and_truncates_failures(tmp_path: Path) -
     assert "❌ FAIL" in md
     assert "cases_sha256:" in md
     assert "## Failing Cases (showing 2 of 4)" in md
-    assert "_... and 2 more failures (see report.json)._" in md
+    assert "_... and 2 more failing cases (see report.json)._" in md
     assert "\\|" in md
     assert "\\`" in md
+
+
+def test_render_markdown_groups_multi_scorer_failures_and_errors_per_case(
+    tmp_path: Path,
+) -> None:
+    ds_dir = _build_fixture_dataset(
+        tmp_path,
+        [
+            {
+                "id": "case-a",
+                "input": "Bad regex pattern in expected",
+                "output": "WRONG_QUEUE",
+                "expected": "[unclosed",
+            },
+            {
+                "id": "case-b",
+                "input": "Verbose answer only fails exact",
+                "output": "Routed to BILLING_REFUND.",
+                "expected": "BILLING_REFUND",
+            },
+        ],
+    )
+
+    report = run_eval(
+        ds_dir,
+        scorers=resolve_scorers(["exact", "contains", "regex"]),
+        min_pass_rate=0.9,
+        created_at="2026-12-28T12:00:00Z",
+    )
+    # Lossless per-(case_id, scorer) failures preserved in report.json model:
+    # case-a fails exact, contains, regex(error) = 3; case-b fails exact = 1 -> 4 raw failures
+    assert len(report.failures) == 4
+
+    md = render_markdown(report, max_failures=20)
+    assert "## Failing Cases (showing 2 of 2)" in md
+    assert "| Case ID | Split | Failed Scorers | Input | Expected | Actual | Reasons |" in md
+    # case-a appears once with scorer order preserved and error status tagged
+    assert md.count("| `case-a` |") == 1
+    assert "| `exact`, `contains`, `regex` (error) |" in md
+    assert "regex: Invalid regex pattern" in md
+    # case-b appears once with single scorer and unprefixed reason
+    assert md.count("| `case-b` |") == 1
+    assert "| `exact` |" in md
+
+    # max_failures truncates on unique failing cases (1 of 2, not 1 of 4)
+    truncated = render_markdown(report, max_failures=1)
+    assert "## Failing Cases (showing 1 of 2)" in truncated
+    assert "| `case-a` |" in truncated
+    assert "| `case-b` |" not in truncated
+    assert "_... and 1 more failing case (see report.json)._" in truncated
 
 
 def test_cli_run_and_standalone_report_exit_codes(tmp_path: Path) -> None:

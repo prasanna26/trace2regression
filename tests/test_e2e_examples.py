@@ -94,17 +94,21 @@ def test_e2e_support_triage_workflow(tmp_path: Path) -> None:
     assert by_scorer["contains"].passed == 13
     assert by_scorer["regex"].passed == 13
 
+    # report.json stays lossless (11 per-(case, scorer) failures); report.md groups per case
+    assert len(eval_report.failures) == 11
+
     report_md = report_md_path.read_text(encoding="utf-8")
     assert "# trace2regression Evaluation Report" in report_md
     assert "❌ FAIL" in report_md
     assert "## Scorer Summary" in report_md
-    assert "## Failing Cases (showing 11 of 11)" in report_md
-    # Verbose responses fail exact only; wrong queues fail all three
-    assert "`triage-004`" in report_md
-    assert "`triage-008`" in report_md
-    assert "`triage-011`" in report_md
-    assert "`triage-014`" in report_md
-    assert "`triage-016`" in report_md
+    assert "## Failing Cases (showing 5 of 5)" in report_md
+    # Verbose responses fail exact only (1 row each); wrong queues fail all three (1 row each)
+    assert report_md.count("| `triage-004` |") == 1
+    assert report_md.count("| `triage-008` |") == 1
+    assert report_md.count("| `triage-011` |") == 1
+    assert report_md.count("| `triage-014` |") == 1
+    assert report_md.count("| `triage-016` |") == 1
+    assert "| `exact`, `contains`, `regex` |" in report_md
     # Unscored cases are never listed as failures
     assert "`triage-017`" not in report_md
     assert "`triage-018`" not in report_md

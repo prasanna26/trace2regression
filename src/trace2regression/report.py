@@ -321,37 +321,62 @@ def render_markdown(report: EvalReport, *, max_failures: int = 20) -> str:
     if not report.failures:
         lines.extend(["## Failing Cases", "", "None."])
     else:
-        shown = report.failures[:max_failures]
-        lines.append(f"## Failing Cases (showing {len(shown)} of {len(report.failures)})")
+        scorer_rank = {name: idx for idx, name in enumerate(report.scorers)}
+        grouped_map: dict[str, list[FailingCaseExcerpt]] = {}
+        for item in sorted(report.failures, key=lambda f: f.case_id):
+            grouped_map.setdefault(item.case_id, []).append(item)
+
+        grouped_cases: list[list[FailingCaseExcerpt]] = [
+            sorted(
+                items,
+                key=lambda f: (scorer_rank.get(f.scorer, len(scorer_rank)), f.scorer),
+            )
+            for items in grouped_map.values()
+        ]
+
+        shown = grouped_cases[:max_failures]
+        lines.append(f"## Failing Cases (showing {len(shown)} of {len(grouped_cases)})")
         lines.append("")
         if shown:
             lines.append(
-                "| Case ID | Split | Scorer | Status | Input | Expected | Actual | Reason |"
+                "| Case ID | Split | Failed Scorers | Input | Expected | Actual | Reasons |"
             )
-            lines.append("|---|---|---|---|---|---|---|---|")
-            for item in shown:
-                input_cell = _escape_md_cell(item.input_excerpt)
+            lines.append("|---|---|---|---|---|---|---|")
+            for items in shown:
+                first = items[0]
+                scorers_cell = ", ".join(
+                    f"`{_escape_md_cell(item.scorer)}` (error)"
+                    if item.status == "error"
+                    else f"`{_escape_md_cell(item.scorer)}`"
+                    for item in items
+                )
+                input_cell = _escape_md_cell(first.input_excerpt)
                 expected_cell = (
-                    f"`{_escape_md_cell(item.expected_excerpt)}`"
-                    if item.expected_excerpt is not None
+                    f"`{_escape_md_cell(first.expected_excerpt)}`"
+                    if first.expected_excerpt is not None
                     else "—"
                 )
                 actual_cell = (
-                    f"`{_escape_md_cell(item.actual_excerpt)}`"
-                    if item.actual_excerpt
+                    f"`{_escape_md_cell(first.actual_excerpt)}`"
+                    if first.actual_excerpt
                     else "*(empty)*"
                 )
-                reason_cell = _escape_md_cell(item.reason or "")
+                if len(items) == 1:
+                    reasons_cell = _escape_md_cell(first.reason or "")
+                else:
+                    reasons_cell = _escape_md_cell(
+                        "; ".join(f"{item.scorer}: {item.reason}" for item in items if item.reason)
+                    )
                 lines.append(
-                    f"| `{_escape_md_cell(item.case_id)}` | `{item.split}` | `{item.scorer}` "
-                    f"| `{item.status}` | {input_cell} | {expected_cell} | {actual_cell} "
-                    f"| {reason_cell} |"
+                    f"| `{_escape_md_cell(first.case_id)}` | `{first.split}` | {scorers_cell} "
+                    f"| {input_cell} | {expected_cell} | {actual_cell} | {reasons_cell} |"
                 )
 
-        remaining = len(report.failures) - len(shown)
+        remaining = len(grouped_cases) - len(shown)
         if remaining > 0:
+            noun = "failing case" if remaining == 1 else "failing cases"
             lines.append("")
-            lines.append(f"_... and {remaining} more failures (see report.json)._")
+            lines.append(f"_... and {remaining} more {noun} (see report.json)._")
 
     return "\n".join(lines) + "\n"
 

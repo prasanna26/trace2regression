@@ -20,6 +20,8 @@ Requires Python `>=3.11` and [`uv`](https://docs.astral.sh/uv/).
 uv sync
 ```
 
+`t2r` is installed as a shorthand alias for `trace2regression` (e.g. `uv run t2r --version`).
+
 The bundled `examples/support_triage_traces.jsonl` contains 20 synthetic support-triage traces (including 2 normalized-input duplicates, 2 unlabeled traces without `expected`, 2 verbose outputs that fail `exact` only, and 3 misrouted tickets that fail all scorers).
 
 ### 1. Build a deterministic dataset
@@ -68,7 +70,7 @@ uv run trace2regression report dataset/report.json
 
 - **Gate:** ❌ FAIL — Gate failed (min_pass_rate=90.0%): exact=68.8% (11/16), contains=81.2% (13/16), regex=81.2% (13/16)
 - **Dataset:** `dataset` (split: `all`, cases: 18, manifest: `b559a7c12e7e`)
-- **Generated:** `2026-12-28T22:54:48Z`
+- **Generated:** `2026-12-29T20:05:48Z`
 
 ## Scorer Summary
 
@@ -80,21 +82,15 @@ uv run trace2regression report dataset/report.json
 
 > Note: Unscored cases (missing `expected`) are excluded from pass-rate denominators and never counted as failures.
 
-## Failing Cases (showing 11 of 11)
+## Failing Cases (showing 5 of 5)
 
-| Case ID | Split | Scorer | Status | Input | Expected | Actual | Reason |
-|---|---|---|---|---|---|---|---|
-| `triage-004` | `dev` | `exact` | `fail` | Our card was billed twice for the annual workspace renewal; please refund the duplicate charge. | `BILLING_REFUND` | `Routed to BILLING_REFUND after verifying duplicate renewal charge.` | Output does not match expected exactly |
-| `triage-008` | `train` | `contains` | `fail` | We detected unrecognized API token activity from an unknown IP range and need immediate token revocation and audit logs. | `SECURITY_AUDIT` | `GENERAL_HOWTO` | Output does not contain expected substring |
-| `triage-008` | `train` | `exact` | `fail` | We detected unrecognized API token activity from an unknown IP range and need immediate token revocation and audit logs. | `SECURITY_AUDIT` | `GENERAL_HOWTO` | Output does not match expected exactly |
-| `triage-008` | `train` | `regex` | `fail` | We detected unrecognized API token activity from an unknown IP range and need immediate token revocation and audit logs. | `SECURITY_AUDIT` | `GENERAL_HOWTO` | Output does not match expected regex |
-| `triage-011` | `train` | `exact` | `fail` | An employee lost their hardware security key and is locked out of MFA recovery. | `ACCESS_MFA` | `Assigned ticket to ACCESS_MFA for hardware key recovery.` | Output does not match expected exactly |
-| `triage-014` | `train` | `contains` | `fail` | All EU workspaces have been completely unreachable with 502 gateway errors for the last 35 minutes. | `INCIDENT_OUTAGE` | `INTEGRATION_WEBHOOK` | Output does not contain expected substring |
-| `triage-014` | `train` | `exact` | `fail` | All EU workspaces have been completely unreachable with 502 gateway errors for the last 35 minutes. | `INCIDENT_OUTAGE` | `INTEGRATION_WEBHOOK` | Output does not match expected exactly |
-| `triage-014` | `train` | `regex` | `fail` | All EU workspaces have been completely unreachable with 502 gateway errors for the last 35 minutes. | `INCIDENT_OUTAGE` | `INTEGRATION_WEBHOOK` | Output does not match expected regex |
-| `triage-016` | `train` | `contains` | `fail` | Please permanently delete our workspace and purge all personal user data under GDPR Article 17. | `ACCOUNT_DELETION` | `BILLING_SEATS` | Output does not contain expected substring |
-| `triage-016` | `train` | `exact` | `fail` | Please permanently delete our workspace and purge all personal user data under GDPR Article 17. | `ACCOUNT_DELETION` | `BILLING_SEATS` | Output does not match expected exactly |
-| `triage-016` | `train` | `regex` | `fail` | Please permanently delete our workspace and purge all personal user data under GDPR Article 17. | `ACCOUNT_DELETION` | `BILLING_SEATS` | Output does not match expected regex |
+| Case ID | Split | Failed Scorers | Input | Expected | Actual | Reasons |
+|---|---|---|---|---|---|---|
+| `triage-004` | `dev` | `exact` | Our card was billed twice for the annual workspace renewal; please refund the duplicate charge. | `BILLING_REFUND` | `Routed to BILLING_REFUND after verifying duplicate renewal charge.` | Output does not match expected exactly |
+| `triage-008` | `train` | `exact`, `contains`, `regex` | We detected unrecognized API token activity from an unknown IP range and need immediate token revocation and audit logs. | `SECURITY_AUDIT` | `GENERAL_HOWTO` | exact: Output does not match expected exactly; contains: Output does not contain expected substring; regex: Output does not match expected regex |
+| `triage-011` | `train` | `exact` | An employee lost their hardware security key and is locked out of MFA recovery. | `ACCESS_MFA` | `Assigned ticket to ACCESS_MFA for hardware key recovery.` | Output does not match expected exactly |
+| `triage-014` | `train` | `exact`, `contains`, `regex` | All EU workspaces have been completely unreachable with 502 gateway errors for the last 35 minutes. | `INCIDENT_OUTAGE` | `INTEGRATION_WEBHOOK` | exact: Output does not match expected exactly; contains: Output does not contain expected substring; regex: Output does not match expected regex |
+| `triage-016` | `train` | `exact`, `contains`, `regex` | Please permanently delete our workspace and purge all personal user data under GDPR Article 17. | `ACCOUNT_DELETION` | `BILLING_SEATS` | exact: Output does not match expected exactly; contains: Output does not contain expected substring; regex: Output does not match expected regex |
 ```
 
 Exit code: **`0`** (pass `--min-pass-rate 0.9` to `report` to enforce the gate in a separate CI promotion step and exit `1` on failure).
