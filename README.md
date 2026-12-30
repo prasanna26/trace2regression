@@ -394,6 +394,8 @@ Use Cases 2–4 above show OpenAI, Anthropic, and keyless local Ollama (`localho
 <details>
 <summary>Custom Python scorer plugin (implementing Scorer Protocol)</summary>
 
+`Scorer` is a Python `typing.Protocol` (structural typing), not an `ABC` base class. Any class that defines a `name: str` attribute and a `score(self, case: DatasetCase) -> CaseScore` method satisfies `Scorer` without inheriting from it.
+
 ```python
 from pathlib import Path
 
@@ -402,7 +404,7 @@ from trace2regression.schema import CaseScore, DatasetCase
 from trace2regression.scorers import ExactScorer
 
 
-class RequiredToolScorer:
+class RequiredToolScorer:  # No base class needed; satisfies Scorer Protocol structurally.
     """Verify that the agent invoked a required tool."""
 
     name = "required_tool"
