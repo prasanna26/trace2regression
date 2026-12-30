@@ -1,28 +1,31 @@
 # trace2regression
 
-Turn production enterprise agent JSONL traces into versioned, content-hashed eval datasets and CI release gates — with deterministic scorers **and** pluggable rubric-driven LLM-as-a-judge evaluation, zero eval SaaS, and zero extra runtime dependencies.
+`trace2regression` (CLI alias: `t2r`) converts agent execution traces into a versioned evaluation dataset. It scores each case with deterministic checks or an LLM judge, then gates releases in CI with exit codes.
 
 ![trace2regression architecture — from raw agent traces to CI release gates](docs/assets/architecture.png)
 
-## Product Walkthrough
+## Walkthrough Video
 
 ![trace2regression graphical product presentation](docs/assets/demo.gif)
 
-> **Full HD Video (1280×720 · 30fps):** [Watch or download `docs/assets/trace2regression-demo.mp4`](docs/assets/trace2regression-demo.mp4) · Reproduce media assets locally with `uv run --no-project --with pillow --with imageio --with imageio-ffmpeg scripts/render_media.py`.
+Full HD video (1280×720, 30 fps): [`docs/assets/trace2regression-demo.mp4`](docs/assets/trace2regression-demo.mp4).
+To regenerate the image and video locally, run:
+
+```bash
+uv run --no-project --with pillow --with imageio --with imageio-ffmpeg scripts/render_media.py
+```
 
 ---
 
-## Why
+## What It Does
 
-Teams shipping everyday enterprise agents (support triage, IT helpdesk, ops routing, document QA) already log JSONL traces — yet those traces rot in storage while prompt edits or tool changes silently regress production behavior. Inspired by **Trace2Eval** ([arXiv:2611.06506](https://arxiv.org/abs/2611.06506)), `trace2regression` (CLI alias `t2r`) closes the **trace → dataset → release gate** loop locally and in CI using boring, deterministic Python:
+Agent teams log production runs, then edit prompts or tools without checking those past runs. Inspired by **Trace2Eval** ([arXiv:2611.06506](https://arxiv.org/abs/2611.06506)), `trace2regression` turns real execution traces into repeatable regression tests for any enterprise agent (support triage, helpdesk, operations routing, document QA).
 
-1. **`build`** — Validates every JSONL line (collecting all 1-based line errors atomically), deduplicates on normalized `input`, assigns a seeded deterministic `train`/`dev` split, and writes `cases.jsonl` + content-hashed `manifest.json`.
-2. **`run`** — Evaluates deterministic scorers (`exact`, `contains`, `regex`) and/or a rubric-guided **`llm_judge`** scorer (OpenAI-compatible, Anthropic, or local Ollama via Python stdlib HTTP) through a single `Scorer` `Protocol`, treats missing `expected` as **unscored** (never failed), writes `report.json` + PR-comment-ready `report.md`, and exits `1` when `--min-pass-rate` fails.
-3. **`report`** — Re-renders `report.md` or enforces a different `--min-pass-rate` directly from a saved `report.json` without re-running scorers.
+The CLI has three commands:
 
----
-
-## How It Works (Flow Diagram)
+1. **`build`** — Validates a JSONL trace file, removes duplicate inputs, assigns a deterministic `train`/`dev` split, and writes `cases.jsonl` and `manifest.json`.
+2. **`run`** — Runs one or more scorers (`exact`, `contains`, `regex`, `llm_judge`) against `cases.jsonl`, writes `report.json` and `report.md`, and enforces `--min-pass-rate`.
+3. **`report`** — Renders `report.md` from an existing `report.json` or re-evaluates `--min-pass-rate` without running scorers again.
 
 ```mermaid
 flowchart LR
@@ -49,17 +52,92 @@ flowchart LR
 
 ---
 
+## Input Traces: How to Generate `traces.jsonl`
+
+`trace2regression` does not depend on any agent framework. Your application or log pipeline produces a **JSON Lines (`.jsonl`)** file: one JSON object per line, UTF-8 encoded.
+
+### Required Format
+
+Only three fields are required: `id`, `input`, and `output`. Four fields are optional: `expected`, `label`, `tool_calls`, and `metadata`.
+
+**Minimum valid trace (1 line in `traces.jsonl`):**
+
+```json
+{"id": "ticket-001", "input": "Reset my SSO password.", "output": "ACCESS_SSO"}
+```
+
+**Full trace with ground truth, tool calls, label, and metadata:**
+
+```json
+{"id": "ticket-008", "input": "Unknown API token activity detected; revoke keys.", "output": "GENERAL_HOWTO", "expected": "SECURITY_AUDIT", "label": "regression", "tool_calls": [{"name": "classify_ticket", "args": {"priority": "high"}, "result": {"queue": "GENERAL_HOWTO"}}], "metadata": {"agent_version": "1.3.0", "channel": "email", "latency_ms": 420}}
+```
+
+Validation rules enforced by `build`:
+- **Strict keys (`extra="forbid"`):** Only the 7 fields listed above are allowed at the top level. Put custom application fields inside `metadata`.
+- **Unique `id`:** Each trace must have a unique, non-blank `id` with no leading or trailing spaces. Duplicate IDs fail `build` with exit code `2`.
+- **Non-blank `input`:** `input` must contain non-whitespace text. `output` may be an empty string (`""`).
+- **Atomic failure:** If any line has invalid JSON or fails schema validation, `build` prints every failing 1-based line number to stderr, exits `2`, and writes nothing to the output directory.
+
+### How Teams Generate `traces.jsonl`
+
+Use whichever path fits your stack:
+
+1. **Log directly from your agent code (simplest).** Append one JSON line per completed run:
+
+```python
+import json
+from pathlib import Path
+
+
+def record_trace(
+    trace_file: Path,
+    *,
+    trace_id: str,
+    user_input: str,
+    agent_output: str,
+    tool_calls: list[dict] | None = None,
+    metadata: dict | None = None,
+    expected: str | None = None,
+    label: str | None = None,
+) -> None:
+    record = {
+        "id": trace_id,
+        "input": user_input,
+        "output": agent_output,
+        "tool_calls": tool_calls or [],
+        "metadata": metadata or {},
+    }
+    if expected is not None:
+        record["expected"] = expected
+    if label is not None:
+        record["label"] = label
+
+    with trace_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+```
+
+2. **Export from existing telemetry.** Run a small script to map rows from your database, OpenTelemetry collector, Langfuse, LangSmith, or Datadog logs into the 7-field JSONL shape above.
+3. **Add `expected` only where you have ground truth.**
+   - Leave `expected` out for raw production logs. Deterministic scorers mark those cases `unscored` rather than `fail`.
+   - When an engineer finds a bad production run (such as a misrouted ticket), copy that trace into your regression file and set `expected` to the correct target output. That trace now gates future releases.
+
+---
+
 ## Quickstart (3 Commands)
 
-Requires Python `>=3.11` and [`uv`](https://docs.astral.sh/uv/). `t2r` is installed as a shorthand alias for `trace2regression`.
+Requirements: Python `>=3.11` and [`uv`](https://docs.astral.sh/uv/). Installing creates both `trace2regression` and the short alias `t2r`.
 
 ```bash
 uv sync
 ```
 
-The bundled [`examples/support_triage_traces.jsonl`](examples/support_triage_traces.jsonl) contains 20 synthetic support-triage traces (including 2 normalized-input duplicates, 2 unlabeled traces without `expected`, 2 verbose outputs that fail `exact` only, and 3 misrouted tickets that fail all scorers).
+The repository includes [`examples/support_triage_traces.jsonl`](examples/support_triage_traces.jsonl) with 20 synthetic support-triage traces:
+- 2 normalized-input duplicates (removed by `build`)
+- 2 unlabeled traces with no `expected` value (reported as `unscored`)
+- 2 verbose answers that include the right queue name (fail `exact`, pass `contains` and `regex`)
+- 3 misrouted tickets (fail all deterministic scorers)
 
-### 1. Build a deterministic dataset
+### 1. Build the dataset
 
 ```bash
 uv run trace2regression build examples/support_triage_traces.jsonl -o dataset/
@@ -73,9 +151,9 @@ Built dataset: dataset
   Manifest hash:      b559a7c12e7e9d1dd0af4de4a8e55a6803c212f0ec9ecdca670f8400da39e120
 ```
 
-Re-running `build` on the same file always produces byte-identical `cases.jsonl` and the exact same `manifest_hash`.
+Running `build` again on unchanged input produces byte-identical `cases.jsonl` and the same `manifest_hash`.
 
-### 2. Run deterministic scorers with a release gate
+### 2. Run scorers and check the release gate
 
 ```bash
 uv run trace2regression run dataset/ --scorers exact,contains,regex --min-pass-rate 0.9
@@ -92,9 +170,9 @@ Reports written:
   dataset/report.md
 ```
 
-Exit code: **`1`** (gate failed; `report.json` and `report.md` are still written so CI can upload or comment them on the PR).
+This command exits with code **`1`** because all three scorers fell below `90.0%`. Both `report.json` and `report.md` are still written so CI can attach them to the pull request.
 
-### 3. Render the PR-ready Markdown report
+### 3. Print the Markdown report
 
 ```bash
 uv run trace2regression report dataset/report.json
@@ -128,15 +206,81 @@ uv run trace2regression report dataset/report.json
 | `triage-016` | `train` | `exact`, `contains`, `regex` | Please permanently delete our workspace and purge all personal user data under GDPR Article 17. | `ACCOUNT_DELETION` | `BILLING_SEATS` | exact: Output does not match expected exactly; contains: Output does not contain expected substring; regex: Output does not match expected regex |
 ```
 
-Exit code: **`0`** (pass `--min-pass-rate 0.9` to `report` to enforce the gate in a separate CI promotion step and exit `1` on failure).
+This command exits with code **`0`**. Pass `--min-pass-rate 0.9` to `report` to enforce the gate in a later CI job without running scorers again.
+
+---
+
+## Scorers: How Each Scorer Works
+
+Every scorer returns a `CaseScore` with one of four statuses: `pass`, `fail`, `unscored`, or `error`.
+
+Pass rate for each scorer is:
+
+```text
+pass_rate = passed / (passed + failed + errored)
+```
+
+- `unscored` cases are excluded from the denominator. They never count as failures.
+- `error` cases stay in the denominator (they count as not passed) and appear in the failing-cases table with an `(error)` label.
+- When `--min-pass-rate` is set, **every** enabled scorer must have at least 1 scored case and `pass_rate >= min_pass_rate`.
+
+### Scorer Comparison
+
+| Scorer | Network | Requires `expected` | How It Grades | Best For |
+|---|---|---|---|---|
+| `exact` | No | Yes | `case.output == case.expected` | Classification queues, enums, structured JSON keys |
+| `contains` | No | Yes | `case.expected in case.output` | Verbose replies that must contain a token, queue, or ID |
+| `regex` | No | Yes | `re.search(case.expected, case.output)` | Pattern formats, ticket IDs, alternation (`A\|B`) |
+| `llm_judge` | Yes (or local Ollama) | Only if no `--judge-rubric` | LLM grades on `0.0–1.0`; passes if `score >= threshold` | Free-text answers, tool-use audits, rubric checks |
+
+### 1. `exact`
+
+Checks strict string equality (`case.output == case.expected`). Matching is case-sensitive and preserves whitespace.
+
+- `expected: "BILLING_REFUND"`, `output: "BILLING_REFUND"` → `pass` (`score: 1.0`)
+- `expected: "BILLING_REFUND"`, `output: "Routed to BILLING_REFUND."` → `fail` (`score: 0.0`)
+- `expected: null` → `unscored` (`score: null`)
+
+Use `exact` when downstream code parses the agent output directly and extra words are a bug.
+
+### 2. `contains`
+
+Checks substring presence (`case.expected in case.output`). Matching is case-sensitive.
+
+- `expected: "BILLING_REFUND"`, `output: "Routed to BILLING_REFUND after verifying charge."` → `pass` (`score: 1.0`)
+- `expected: "SECURITY_AUDIT"`, `output: "GENERAL_HOWTO"` → `fail` (`score: 0.0`)
+- `expected: null` → `unscored` (`score: null`)
+
+Use `contains` when your agent writes natural sentences around a required keyword, entity, or queue name.
+
+### 3. `regex`
+
+Treats `case.expected` as a Python regular expression and runs `re.search(case.expected, case.output)`.
+
+- `expected: "TICKET-[0-9]{4}"`, `output: "Opened TICKET-4821 for ops."` → `pass` (`score: 1.0`)
+- `expected: "^(SECURITY_AUDIT|INCIDENT_OUTAGE)$"`, `output: "GENERAL_HOWTO"` → `fail` (`score: 0.0`)
+- `expected: "[unclosed"`, `output: "anything"` → `error` (`Invalid regex pattern`, run continues)
+- `expected: null` → `unscored` (`score: null`)
+
+Use `regex` when valid outputs follow a known pattern or allow a fixed set of alternatives. Note that `expected` strings with literal `[` or `(` characters are parsed as regex syntax by this scorer.
+
+### 4. `llm_judge`
+
+Evaluates each case with a language model over Python stdlib HTTP (`urllib.request`). No third-party SDK is installed.
+
+For each case, `llm_judge` executes five steps:
+
+1. **Check preconditions.** If `case.expected` is `None` and `--judge-rubric` is not set, it returns `unscored` immediately and makes no network call. If `--judge-rubric` is set, it grades the case even without `expected`.
+2. **Build the prompt.** It sends `input`, `output`, `tool_calls` (when present), `expected` (when present), and your rubric text (when provided) to the model, asking for JSON: `{"score": <0.0..1.0>, "reason": "<1-2 sentences>", "criteria": {...}}`.
+3. **Call the provider.** It sends a POST request to an OpenAI-compatible `/chat/completions` endpoint (OpenAI, Ollama, vLLM, OpenRouter, LiteLLM, Gemini OpenAI-compat) or Anthropic `/v1/messages`. Transient HTTP `429`/`502`/`503`/`504` responses and timeouts retry up to 2 times with backoff.
+4. **Parse and threshold deterministically.** It extracts the JSON object (stripping Markdown fences if present), validates `score` is a finite number in `[0.0, 1.0]`, and sets `status = "pass"` if `score >= --judge-pass-threshold` (default `0.7`), else `status = "fail"`.
+5. **Isolate errors and redact secrets.** HTTP errors, timeouts, or unparseable model outputs return `status = "error"` so one bad call never aborts the suite. API keys are read only from environment variables, redacted from all error text, and never written to `report.json` or `report.md`.
 
 ---
 
 ## Examples
 
-### 1. LLM-as-a-Judge with OpenAI (Deterministic + Semantic Gate)
-
-Combine fast deterministic checks with semantic rubric judging in one pass. API keys are **never** accepted as CLI flags — they are read exclusively from environment variables and redacted from all error messages and reports.
+### 1. Deterministic + OpenAI LLM Judge
 
 ```bash
 export OPENAI_API_KEY="sk-..."
@@ -151,11 +295,11 @@ uv run t2r run dataset/ \
 ```
 
 With [`examples/support_triage_rubric.md`](examples/support_triage_rubric.md):
-- Verbose but accurate responses like `triage-004` (`"Routed to BILLING_REFUND after verifying duplicate renewal charge."`) fail `exact` yet **pass** `llm_judge` (`score >= 0.85`).
-- Dangerous misroutings like `triage-008` (`SECURITY_AUDIT` → `GENERAL_HOWTO`) fail both deterministic checks and `llm_judge`.
-- Unlabeled production traces without `expected` (`triage-019`, `triage-020`) stay `unscored` when no rubric is passed, or are evaluated against the rubric when `--judge-rubric` is provided.
+- Verbose answers like `triage-004` fail `exact` but pass `llm_judge`.
+- Misrouted security or outage tickets (`triage-008`, `triage-014`, `triage-016`) fail both deterministic scorers and `llm_judge`.
+- Unlabeled cases (`triage-019`, `triage-020`) are graded against the rubric because `--judge-rubric` is set.
 
-### 2. LLM-as-a-Judge with Anthropic Claude
+### 2. Anthropic Claude LLM Judge
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
@@ -168,9 +312,9 @@ uv run t2r run dataset/ \
   --min-pass-rate 0.85
 ```
 
-### 3. Local LLM-as-a-Judge via Ollama (Zero Cloud Keys, Zero Cost)
+### 3. Local Ollama LLM Judge (No API Key)
 
-Any OpenAI-compatible local server (`localhost`, `127.0.0.1`, or `::1`) runs **keyless** out of the box:
+Loopback URLs (`localhost`, `127.0.0.1`, `::1`) do not require an API key:
 
 ```bash
 uv run t2r run dataset/ \
@@ -182,11 +326,11 @@ uv run t2r run dataset/ \
   --judge-pass-threshold 0.75
 ```
 
-> Works identically with **vLLM**, **LiteLLM**, **OpenRouter**, or **Gemini's OpenAI-compatible endpoint** by setting `--judge-base-url` and `--judge-api-key-env` (e.g., `--judge-api-key-env GEMINI_API_KEY`).
+For other OpenAI-compatible hosts (vLLM, LiteLLM, OpenRouter, Gemini), set `--judge-base-url` and `--judge-api-key-env` (for example, `--judge-api-key-env GEMINI_API_KEY`).
 
-### 4. Custom Python `Scorer` Plugin
+### 4. Custom Python Scorer
 
-Every scorer implements a tiny 2-member `Protocol` (`name: str` and `score(case: DatasetCase) -> CaseScore`):
+Implement the two-member `Scorer` `Protocol` (`name` and `score(case) -> CaseScore`):
 
 ```python
 from pathlib import Path
@@ -197,7 +341,7 @@ from trace2regression.scorers import ExactScorer
 
 
 class RequiredToolScorer:
-    """Verify the agent invoked a required tool before answering."""
+    """Check that the agent called a required tool."""
 
     name = "required_tool"
 
@@ -212,7 +356,7 @@ class RequiredToolScorer:
             scorer=self.name,
             status="pass" if passed else "fail",
             score=1.0 if passed else 0.0,
-            reason=f"Tool '{required}' {'invoked' if passed else 'missing'}",
+            reason=f"Tool '{required}' {'called' if passed else 'missing'}",
         )
 
 
@@ -224,10 +368,10 @@ report = run_eval(
 write_report_artifacts(report, Path("dataset"))
 ```
 
-### 5. GitHub Actions CI Release Gate
+### 5. GitHub Actions CI Gate
 
 ```yaml
-- name: Gate release on regression dataset
+- name: Run trace regression gate
   run: |
     uv run t2r build examples/support_triage_traces.jsonl -o dataset/
     uv run t2r run dataset/ --scorers exact,contains,regex --min-pass-rate 0.9
@@ -239,63 +383,64 @@ write_report_artifacts(report, Path("dataset"))
 
 | Code | Meaning |
 |---|---|
-| `0` | Command succeeded (and quality gate passed or was not configured) |
-| `1` | Quality gate failed (`pass_rate < min_pass_rate` or `0` scored cases for an active gate) |
-| `2` | Usage error, missing/corrupt file, schema validation error, duplicate trace `id`, unknown scorer, or missing judge model / cloud API key |
+| `0` | Command succeeded. If a gate was set, all scorers passed it. |
+| `1` | Release gate failed (`pass_rate < min_pass_rate`, or a scorer had `0` scored cases). |
+| `2` | Invalid arguments, missing file, malformed JSONL, schema error, duplicate `id`, unknown scorer, or missing judge model / cloud API key. |
 
 ---
 
-## Schemas (`schema_version = "1.0"`)
+## Artifact Schemas (`schema_version = "1.0"`)
 
-All persisted contracts use strict Pydantic v2 models (`extra="forbid"`) so typos in top-level keys (e.g., `outputs` or `expect`) fail fast with 1-based line numbers instead of silently dropping data.
+All persisted artifacts use Pydantic v2 models with `extra="forbid"`.
 
 ### Input Trace (`traces.jsonl` → `TraceRecord`)
 
-| Field | Type | Required | Notes |
+| Field | Type | Required | Description |
 |---|---|---|---|
-| `id` | `str` | Yes | Primary key; non-empty, no leading/trailing whitespace; duplicate IDs fail `build` with exit `2` |
-| `input` | `str` | Yes | Non-blank prompt/ticket text; normalized (`NFKC`, collapsed whitespace, `casefold`) for dedup while preserved verbatim |
-| `output` | `str` | Yes | Agent response text (empty string `""` allowed) |
-| `expected` | `str \| null` | No | Ground-truth target (or Python regex pattern for `regex` scorer); `null`/omitted → `unscored` (unless `--judge-rubric` is given to `llm_judge`) |
-| `label` | `str \| null` | No | Optional human review or triage tag (e.g., `"good"`, `"verbose"`, `"regression"`); preserved verbatim in `cases.jsonl` |
-| `tool_calls` | `list[ToolCall]` | No | Optional list of `{name, args, result, error}` tool invocations (included in `llm_judge` prompts) |
-| `metadata` | `dict[str, Any]` | No | Arbitrary key-value context (`agent_version`, `channel`, `latency_ms`, etc.) |
+| `id` | `str` | Yes | Unique primary key. Non-empty, no leading or trailing spaces. |
+| `input` | `str` | Yes | Non-blank user prompt or ticket text. Normalized (`NFKC`, single spaces, `casefold`) for deduplication, stored verbatim. |
+| `output` | `str` | Yes | Agent response text. Empty string `""` is valid. |
+| `expected` | `str \| null` | No | Target answer or regex pattern. Omit or set `null` for unlabeled runs. |
+| `label` | `str \| null` | No | Optional human tag (for example, `"good"`, `"verbose"`, `"regression"`). Preserved verbatim. |
+| `tool_calls` | `list[ToolCall]` | No | Optional list of `{name, args, result, error}` tool calls. Passed to `llm_judge`. |
+| `metadata` | `dict[str, Any]` | No | Arbitrary key-value context (`agent_version`, `channel`, `latency_ms`). |
 
 ### Curated Case (`dataset/cases.jsonl` → `DatasetCase`)
 
-Preserves every field of `TraceRecord` verbatim (sorted ascending by `id`, compact canonical JSON) plus:
+Contains all fields of `TraceRecord` verbatim (sorted ascending by `id`, compact JSON) plus:
 
-| Field | Type | Notes |
+| Field | Type | Description |
 |---|---|---|
-| `split` | `"train" \| "dev"` | Deterministic assignment from top 53 bits of `SHA-256(f"{seed}:{id}")` |
+| `split` | `"train" \| "dev"` | Deterministic split from the top 53 bits of `SHA-256(f"{seed}:{id}")`. |
 
 ### Dataset Manifest (`dataset/manifest.json` → `Manifest`)
 
-| Field | Type | Included in `manifest_hash` | Notes |
+| Field | Type | In `manifest_hash` | Description |
 |---|---|---|---|
-| `schema_version` | `"1.0"` | Yes | Artifact contract version |
-| `source_file` | `str` | No | Input basename only (no host path leakage) |
-| `source_sha256` | `str` | Yes | SHA-256 hex digest of raw input JSONL bytes |
-| `cases_sha256` | `str` | Yes | SHA-256 hex digest of written `cases.jsonl` bytes |
-| `total_input_records` | `int` | Yes | Total validated records read from input |
-| `case_count` | `int` | Yes | Unique cases written to `cases.jsonl` |
-| `duplicates_removed` | `int` | Yes | Count of normalized-input duplicates dropped (first occurrence kept) |
-| `dropped_duplicate_ids` | `list[str]` | Yes | Sorted IDs of dropped duplicate traces |
-| `split_seed` | `int` | Yes | Seed passed to `--seed` (default `42`) |
-| `train_ratio` | `float` | Yes | Ratio passed to `--train-ratio` (default `0.8`) |
-| `split_counts` | `{"train": int, "dev": int}` | Yes | Case counts per split |
-| `created_at` | `str` | No | ISO-8601 UTC (`--created-at` > `SOURCE_DATE_EPOCH` > wall clock) |
-| `manifest_hash` | `str` | No | SHA-256 hex digest over the canonical deterministic fields above |
+| `schema_version` | `"1.0"` | Yes | Artifact contract version. |
+| `source_file` | `str` | No | Input filename only (no local directory paths). |
+| `source_sha256` | `str` | Yes | SHA-256 hex digest of raw input bytes. |
+| `cases_sha256` | `str` | Yes | SHA-256 hex digest of `cases.jsonl` bytes. |
+| `total_input_records` | `int` | Yes | Count of validated input lines. |
+| `case_count` | `int` | Yes | Count of unique cases written to `cases.jsonl`. |
+| `duplicates_removed` | `int` | Yes | Count of normalized-input duplicates dropped (first occurrence kept). |
+| `dropped_duplicate_ids` | `list[str]` | Yes | Sorted IDs of dropped duplicates. |
+| `split_seed` | `int` | Yes | Seed from `--seed` (default `42`). |
+| `train_ratio` | `float` | Yes | Ratio from `--train-ratio` (default `0.8`). |
+| `split_counts` | `{"train": int, "dev": int}` | Yes | Case count per split. |
+| `created_at` | `str` | No | ISO-8601 UTC timestamp (`--created-at` > `SOURCE_DATE_EPOCH` > system clock). |
+| `manifest_hash` | `str` | No | SHA-256 hex digest of the canonical deterministic fields marked `Yes` above. |
 
 ---
 
-## Design Choices
+## Engineering Decisions
 
-- **Deterministic scorers first, zero-dependency LLM-as-a-judge second:** Deterministic checks (`exact`, `contains`, `regex`) stay 100% offline, instant, and free on every PR. When semantic or rubric evaluation is needed, `llm_judge` uses only Python stdlib `urllib.request` (supporting OpenAI-compatible servers, Anthropic, and keyless local Ollama) so runtime dependencies stay strictly `typer` + `pydantic`.
-- **Deterministic thresholding & secret safety for `llm_judge`:** Pass/fail is always computed deterministically from `score >= --judge-pass-threshold` (default `0.7`) rather than trusting inconsistent LLM prose verdicts. API keys are env-var-only (never CLI flags), `base_url` is sanitized to host-only in `report.json`, and secrets are scrubbed from every error reason and report artifact.
-- **Why `unscored` ≠ failed (and why `0/0` still fails an active gate):** Real trace exports mix labeled golden examples with unlabeled production traffic. Missing `expected` marks a case `unscored` and removes it from the denominator (`passed / scored_cases`) so unlabeled logs never inflate failure counts (while `--judge-rubric` lets `llm_judge` evaluate unlabeled cases intentionally). If `--min-pass-rate` is configured and a scorer has `0` scored cases, the gate explicitly **fails** so an empty suite can never green-light a release.
-- **Content-addressed manifest hashing (excluding `created_at`):** `manifest.json` records `created_at` for auditability, while `manifest_hash` hashes an explicit allowlist of deterministic fields (`MANIFEST_HASH_FIELDS`), excluding `created_at` and `source_file`. Re-running `build` on unchanged traces always yields byte-identical `cases.jsonl` and an identical `manifest_hash` (and setting `--created-at` or `SOURCE_DATE_EPOCH` yields byte-identical `manifest.json` too).
-- **Adapting Trace2Eval ([arXiv:2611.06506](https://arxiv.org/abs/2611.06506)) to enterprise agents:** Trace2Eval demonstrated turning real coding-agent traces into continually updated, rubric-calibrated benchmarks. Enterprise agents (support triage, helpdesk, ops routing, doc QA) rarely produce unit-testable code diffs, so `trace2regression` brings the same trace-to-regression-gate discipline to generic JSONL traces with deterministic checks, custom Markdown rubrics, and per-case PR summaries.
+- **Deterministic checks by default, optional LLM judge without extra dependencies:** `exact`, `contains`, and `regex` run offline with zero API keys. `llm_judge` uses Python stdlib `urllib.request`, keeping runtime dependencies limited to `typer` and `pydantic`.
+- **Numeric threshold over prose verdicts:** `llm_judge` computes `pass`/`fail` from `score >= --judge-pass-threshold` rather than relying on free-form model wording.
+- **Secret isolation:** API keys are never accepted on the command line (avoiding shell history and process-list exposure). `base_url` is reduced to `host[:port]` in `report.json`, and secrets are scrubbed from every error string.
+- **`unscored` is not `fail`, and `0` scored cases fails an active gate:** Production trace exports often contain unlabeled runs. Excluding `unscored` rows prevents false failures; failing an active gate on `0` scored cases prevents an empty suite from passing CI.
+- **Content-addressed `manifest_hash`:** Excluding `created_at` and `source_file` from `manifest_hash` guarantees the same input traces always yield the same dataset hash. Pass `--created-at` or set `SOURCE_DATE_EPOCH` for byte-identical `manifest.json` files too.
+- **Scope relative to Trace2Eval ([arXiv:2611.06506](https://arxiv.org/abs/2611.06506)):** Trace2Eval focuses on rebuilding coding-agent sandboxes from traces. Enterprise agents usually call APIs and return text or routing decisions rather than code patches, so `trace2regression` uses a generic JSONL trace contract, deterministic gates, and Markdown rubrics.
 
 ---
 
@@ -311,9 +456,9 @@ uv run pytest -v
 
 ## Roadmap
 
-- [x] **v0.1** — Deterministic curation (`build`), `exact`/`contains`/`regex` scorers (`run`), per-case PR Markdown reports (`report`), `t2r` alias, CI gate exit codes.
-- [x] **v0.2** — Pluggable stdlib **LLM-as-a-judge** (`llm_judge`) for OpenAI-compatible, Anthropic, and keyless local Ollama with custom Markdown rubrics.
-- [ ] **Trace ingest adapters** — mappers from LangGraph, OpenTelemetry spans, and common observability exports into `TraceRecord`.
-- [ ] **Run-to-run regression diffs** — comparing two `report.json` artifacts to highlight newly broken or fixed cases.
-- [ ] **Parallel LLM judge execution** — opt-in `--max-workers` concurrency for large trace suites.
-- [ ] **PyPI publishing** — tagged release workflow for `pip install trace2regression` / `uvx trace2regression`.
+- [x] **v0.1** — Dataset curation (`build`), deterministic scorers (`exact`, `contains`, `regex`), per-case Markdown reports (`report`), `t2r` alias, CI gate exit codes.
+- [x] **v0.2** — Stdlib LLM-as-a-judge (`llm_judge`) for OpenAI-compatible, Anthropic, and local Ollama endpoints with Markdown rubrics.
+- [ ] **Trace ingest adapters** — Converters from LangGraph, OpenTelemetry spans, and common trace stores into `traces.jsonl`.
+- [ ] **Run-to-run regression diff** — Compare two `report.json` files to list newly broken and newly fixed cases.
+- [ ] **Concurrent LLM judging** — Opt-in `--max-workers` flag for large suites.
+- [ ] **PyPI release** — Tagged publishing workflow for `pip install trace2regression` and `uvx trace2regression`.
